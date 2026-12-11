@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">بورسک</string>
+    <string name="monitor_channel">پایش بازار بورسک</string>
+    <string name="monitor_notification_title">پایش بورسک فعال است</string>
+</resources>
