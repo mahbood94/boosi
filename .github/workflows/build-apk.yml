@@ -1,0 +1,141 @@
+
+name: Boursek Android Native 0.6.4 - Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: boursek-android-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Test, build and verify APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Validate Python source and run all project tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python --version
+          python -m compileall -q app/src/main/python
+          python -m unittest discover -s tests -v
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '15859902'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install Android SDK 36 and Build Tools 36.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Set up Gradle 8.14.4 (cache disabled for deterministic clean build)
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.4'
+          cache-disabled: true
+
+      - name: Verify build toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          python --version
+          gradle --version
+          test -d "$ANDROID_HOME/platforms/android-36"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+
+      - name: Restore optional stable signing key
+        shell: bash
+        env:
+          BOURSEK_KEYSTORE_BASE64: ${{ secrets.BOURSEK_KEYSTORE_BASE64 }}
+          BOURSEK_STORE_PASSWORD: ${{ secrets.BOURSEK_STORE_PASSWORD }}
+          BOURSEK_KEY_ALIAS: ${{ secrets.BOURSEK_KEY_ALIAS }}
+          BOURSEK_KEY_PASSWORD: ${{ secrets.BOURSEK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${BOURSEK_KEYSTORE_BASE64:-}" ]]; then
+            echo "No stable signing keystore configured; using runner debug key."
+            echo "For update-in-place installs, configure the four BOURSEK_* signing secrets before the first successful install."
+            exit 0
+          fi
+          for name in BOURSEK_STORE_PASSWORD BOURSEK_KEY_ALIAS BOURSEK_KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing required signing secret: $name" >&2
+              exit 1
+            fi
+          done
+          KEYSTORE_PATH="$RUNNER_TEMP/boursek-signing.p12"
+          printf '%s' "$BOURSEK_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+          echo "BOURSEK_KEYSTORE_FILE=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Debug APK
+        shell: bash
+        env:
+          BOURSEK_STORE_PASSWORD: ${{ secrets.BOURSEK_STORE_PASSWORD }}
+          BOURSEK_KEY_ALIAS: ${{ secrets.BOURSEK_KEY_ALIAS }}
+          BOURSEK_KEY_PASSWORD: ${{ secrets.BOURSEK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Verify APK, package output and calculate SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
+          mkdir -p dist
+          cp "$APK" "dist/Boursek-Android-Native-0.6.4-debug.apk"
+          cd dist
+          sha256sum "Boursek-Android-Native-0.6.4-debug.apk" > "Boursek-Android-Native-0.6.4-debug.apk.sha256"
+          ls -lh
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: Boursek-Android-Native-0.6.4-debug
+          path: |
+            dist/Boursek-Android-Native-0.6.4-debug.apk
+            dist/Boursek-Android-Native-0.6.4-debug.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostic build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Boursek-Android-Native-0.6.4-build-reports
+          path: |
+            **/build/reports/**
+            **/build/outputs/logs/**
+          if-no-files-found: ignore
+          retention-days: 7
